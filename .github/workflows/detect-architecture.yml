@@ -1,0 +1,174 @@
+name: Detect QCOW2 Architecture
+
+on:
+  push:
+    paths:
+      - '**.qcow2'
+      - '**.img'
+  pull_request:
+    paths:
+      - '**.qcow2'
+      - '**.img'
+  workflow_dispatch:
+
+jobs:
+  detect-architecture:
+    runs-on: ubuntu-latest
+    
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+      
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y qemu-utils file libguestfs-tools
+      
+      - name: Find disk images
+        id: find-images
+        run: |
+          echo "Finding QCOW2 and raw images..."
+          images=$(find . -type f \( -name "*.qcow2" -o -name "*.img" \) | tr '\n' ' ')
+          echo "images=$images" >> $GITHUB_OUTPUT
+          echo "Found images: $images"
+      
+      - name: Detect architecture for each image
+        run: |
+          images="${{ steps.find-images.outputs.images }}"
+          
+          if [ -z "$images" ]; then
+            echo "❌ No QCOW2 or IMG files found in repository"
+            exit 1
+          fi
+          
+          echo "## Architecture Detection Results" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "| Image | Architecture | Details |" >> $GITHUB_STEP_SUMMARY
+          echo "|-------|--------------|---------|" >> $GITHUB_STEP_SUMMARY
+          
+          for image in $images; do
+            echo "================================================"
+            echo "Analyzing: $image"
+            echo "================================================"
+            
+            # Get image info
+            qemu-img info "$image"
+            
+            # Extract and analyze kernel/binaries
+            echo ""
+            echo "Extracting binaries to detect architecture..."
+            
+            # Create temp mount point
+            mkdir -p /tmp/qcow2-mount
+            
+            # Use guestfish to extract and analyze files
+            arch_detected="Unknown"
+            details=""
+            
+            # Try to detect using guestfish
+            if sudo guestfish -a "$image" -i ls /boot 2>/dev/null | grep -q "vmlinuz\|kernel"; then
+              # Mount and extract kernel
+              sudo guestfish -a "$image" -i download /boot/vmlinuz* /tmp/kernel 2>/dev/null || true
+              sudo guestfish -a "$image" -i download /boot/kernel* /tmp/kernel 2>/dev/null || true
+              
+              if [ -f /tmp/kernel ]; then
+                file_output=$(file /tmp/kernel)
+                echo "$file_output"
+                
+                if echo "$file_output" | grep -q "ARM aarch64\|ARM64"; then
+                  arch_detected="ARM64 (aarch64)"
+                  details="✅ Compatible with Oracle OCI Ampere (A1)"
+                elif echo "$file_output" | grep -q "x86-64\|x86_64"; then
+                  arch_detected="x86_64 (AMD64)"
+                  details="✅ Compatible with Oracle OCI AMD/Intel shapes"
+                elif echo "$file_output" | grep -q "80386\|i386"; then
+                  arch_detected="x86 (32-bit)"
+                  details="⚠️ 32-bit architecture (limited support)"
+                else
+                  arch_detected="Unknown"
+                  details="❌ Could not determine architecture"
+                fi
+                
+                sudo rm /tmp/kernel
+              fi
+            else
+              # Fallback: try to list and analyze any executable
+              echo "Kernel not found in /boot, trying alternative detection..."
+              
+              # List all files and find executables
+              sudo guestfish -a "$image" -i find / 2>/dev/null | head -20 | while read filepath; do
+                if sudo guestfish -a "$image" -i is-file "$filepath" 2>/dev/null; then
+                  sudo guestfish -a "$image" -i download "$filepath" /tmp/testfile 2>/dev/null || continue
+                  
+                  if file /tmp/testfile | grep -q "ELF.*executable"; then
+                    file_output=$(file /tmp/testfile)
+                    echo "Found executable: $filepath"
+                    echo "$file_output"
+                    
+                    if echo "$file_output" | grep -q "ARM aarch64\|ARM64"; then
+                      arch_detected="ARM64 (aarch64)"
+                      details="✅ Compatible with Oracle OCI Ampere (A1)"
+                      sudo rm /tmp/testfile
+                      break
+                    elif echo "$file_output" | grep -q "x86-64\|x86_64"; then
+                      arch_detected="x86_64 (AMD64)"
+                      details="✅ Compatible with Oracle OCI AMD/Intel shapes"
+                      sudo rm /tmp/testfile
+                      break
+                    fi
+                  fi
+                  
+                  sudo rm -f /tmp/testfile
+                fi
+              done
+            fi
+            
+            # Add to summary
+            if [ "$arch_detected" = "ARM64 (aarch64)" ]; then
+              icon="🟢"
+            elif [ "$arch_detected" = "x86_64 (AMD64)" ]; then
+              icon="🔵"
+            else
+              icon="⚪"
+            fi
+            
+            echo "| $icon \`$image\` | **$arch_detected** | $details |" >> $GITHUB_STEP_SUMMARY
+            
+            echo ""
+            echo "Result: $arch_detected"
+            echo ""
+          done
+          
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "### Legend" >> $GITHUB_STEP_SUMMARY
+          echo "- 🟢 ARM64 - Use with Oracle OCI shapes: VM.Standard.A1.Flex" >> $GITHUB_STEP_SUMMARY
+          echo "- 🔵 x86_64 - Use with Oracle OCI shapes: VM.Standard.E2.1.Micro, etc." >> $GITHUB_STEP_SUMMARY
+          echo "- ⚪ Unknown - Could not detect architecture" >> $GITHUB_STEP_SUMMARY
+      
+      - name: Create architecture report artifact
+        run: |
+          mkdir -p reports
+          
+          images="${{ steps.find-images.outputs.images }}"
+          
+          cat > reports/architecture-report.md << 'EOF'
+          # QCOW2 Architecture Detection Report
+          
+          Generated on: $(date -u +"%Y-%m-%d %H:%M:%S UTC")
+          
+          ## Images Analyzed
+          
+          EOF
+          
+          for image in $images; do
+            echo "### $image" >> reports/architecture-report.md
+            qemu-img info "$image" >> reports/architecture-report.md
+            echo "" >> reports/architecture-report.md
+          done
+      
+      - name: Upload architecture report
+        uses: actions/upload-artifact@v4
+        with:
+          name: architecture-report
+          path: reports/architecture-report.md
+          retention-days: 30
